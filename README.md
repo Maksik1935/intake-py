@@ -5,8 +5,11 @@
 Стенд доступен на http://84.252.135.101/
 
 Данные тестовых аккаунтов: 
+
 admin@example.com d09ec16be90deb8079813152de2cb9b35cdc
+
 reviewer@example.com 7eaa3539c380bfd529fb112ed3fae7e0803e
+
 client@example.com 5de16c0897025d0adeca022873879eff9673
 
 ## Запуск на VPS
