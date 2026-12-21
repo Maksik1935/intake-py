@@ -1,0 +1,63 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  backend:
+    runs-on: ubuntu-24.04
+    services:
+      db:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: intake_test
+          POSTGRES_USER: intake
+          POSTGRES_PASSWORD: ci-only
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U intake -d intake_test"
+          --health-interval 3s --health-retries 20
+      redis:
+        image: redis:7-alpine
+        ports: ["6379:6379"]
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 3s --health-retries 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - run: uv sync --locked
+      - run: uv run ruff check .
+      - run: uv run ruff format --check app tests migrations
+      - name: Миграции на PostgreSQL
+        env:
+          DATABASE_URL: postgresql+asyncpg://intake:ci-only@127.0.0.1:5432/intake_test
+        run: |
+          uv run alembic upgrade head
+          uv run alembic check
+      - name: Тесты на PostgreSQL и Redis
+        env:
+          TEST_DATABASE_URL: postgresql+asyncpg://intake:ci-only@127.0.0.1:5432/intake_test
+          TEST_REDIS_URL: redis://127.0.0.1:6379/15
+        run: uv run python -m pytest -q
+      - name: Контракт OpenAPI актуален
+        run: |
+          uv run python -c 'import json; from pathlib import Path; from app.main import app; Path("docs/openapi.json").write_text(json.dumps(app.openapi(), ensure_ascii=False, indent=2, sort_keys=True) + "\n", encoding="utf-8")'
+          git diff --exit-code docs/openapi.json
+
+  containers:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: sh -n scripts/demo.sh && sh -n scripts/install-docker.sh
+      # Сборка образов заодно проверяет типы и сборку фронтенда.
+      - run: docker compose build api frontend
+      - run: docker compose up -d --wait
+      - run: curl -fsS http://127.0.0.1:8080/api/v1/ready
+      - if: failure()
+        run: docker compose logs --tail=80

@@ -1,0 +1,99 @@
+x-backend: &backend
+  image: secure-intake-api
+  environment:
+    DB_HOST: db
+    DB_PORT: "5432"
+    POSTGRES_PASSWORD_FILE: /run/intake/db_password
+    REDIS_URL: redis://redis:6379/0
+    PUBLIC_ORIGIN: "${INTAKE_ORIGIN:-http://localhost:8080}"
+  volumes:
+    - credentials:/run/intake:ro
+
+services:
+  secrets:
+    image: python:3.13-slim
+    # Пароль создаётся один раз; повторный запуск его сохраняет.
+    command:
+      - python
+      - -c
+      - |
+        import os, secrets
+        path = "/run/intake/db_password"
+        if not os.path.exists(path):
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o444)
+            os.write(fd, secrets.token_urlsafe(36).encode())
+            os.close(fd)
+            os.chmod(path, 0o444)
+        assert os.path.getsize(path) > 0, "empty password file"
+    volumes:
+      - credentials:/run/intake
+
+  db:
+    restart: unless-stopped
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: intake
+      POSTGRES_USER: intake
+      POSTGRES_PASSWORD_FILE: /run/intake/db_password
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - credentials:/run/intake:ro
+    depends_on:
+      secrets: { condition: service_completed_successfully }
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U intake -d intake"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  redis:
+    restart: unless-stopped
+    image: redis:7-alpine
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  migrate:
+    <<: *backend
+    pull_policy: never
+    command: ["alembic", "upgrade", "head"]
+    depends_on:
+      secrets: { condition: service_completed_successfully }
+      db: { condition: service_healthy }
+
+  api:
+    build: .
+    pull_policy: build
+    restart: unless-stopped
+    <<: *backend
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+      db: { condition: service_healthy }
+      redis: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/v1/ready', timeout=2)"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+
+  worker:
+    <<: *backend
+    pull_policy: never
+    command: ["python", "-m", "app.worker"]
+    restart: unless-stopped
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+      db: { condition: service_healthy }
+
+  frontend:
+    restart: unless-stopped
+    build: ./frontend
+    ports: ["${INTAKE_PUBLISH:-127.0.0.1:8080}:80"]
+    depends_on:
+      api: { condition: service_healthy }
+
+volumes:
+  credentials:
+  pgdata:
